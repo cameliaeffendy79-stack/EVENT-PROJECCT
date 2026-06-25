@@ -1,11 +1,10 @@
 import { z } from "zod";
 
 export const ticketSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().min(1, "Ticket name is required"),
 
-  price: z.number().min(0),
-
-  quota: z.number().min(1),
+  price: z.coerce.number().min(0, "Price cannot be negative"),
+  quota: z.coerce.number().int().min(1,"Quota must be at least 1"),
 });
 
 export const createEventSchema =
@@ -32,10 +31,10 @@ export const createEventSchema =
       z.string().optional(),
 
     latitude:
-      z.number().optional(),
+      z.number().nullable().optional(),
 
     longitude:
-      z.number().optional(),
+      z.number().nullable().optional(),
 
     tickets: z
       .array(ticketSchema)

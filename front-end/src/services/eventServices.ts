@@ -21,10 +21,12 @@ export interface Event {
 /////////////////////////////////////////////////////
 // ✅ GET ALL EVENTS
 /////////////////////////////////////////////////////
-export async function getEvents() {
-  const response =
-    await api.get("/events");
-
+export async function getEvents(query: string = "", signal?: AbortSignal) {
+  // Menambahkan query search ke URL jika ada
+  const response = await api.get("/events", { 
+    params: { search: query },
+    signal // Meneruskan signal ke axios
+  });
   return response.data.data;
 }
 

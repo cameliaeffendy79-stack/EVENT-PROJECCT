@@ -3,7 +3,9 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 enum Role {
@@ -12,9 +14,12 @@ enum Role {
 }
 
 enum TransactionStatus {
-  PENDING
-  ACCEPTED
+  WAITING_FOR_PAYMENT
+  WAITING_FOR_ADMIN_CONFIRMATION
+  DONE
   REJECTED
+  EXPIRED
+  CANCELED
 }
 
 model users {
@@ -65,6 +70,8 @@ model events {
   latitude      Decimal?  @db.Decimal
   longitude     Decimal?  @db.Decimal
 
+  images        Json?     @default("[]")
+
   users        users?         @relation(fields: [organizer_id], references: [id])
   reviews      reviews[]
   tickets      tickets[]
@@ -88,7 +95,7 @@ model transactions {
   id              Int               @id @default(autoincrement())
   user_id         Int?
   event_id        Int?
-  status          TransactionStatus @default(PENDING) // ✅ ENUM
+  status          TransactionStatus @default( WAITING_FOR_PAYMENT) // ✅ ENUM
   total_price     Int?
   payment_proof   String?
   expired_at      DateTime?         @db.Timestamp(6)
@@ -98,6 +105,7 @@ model transactions {
   final_price     Int?
   coupon_id       Int?
   voucher_id      Int?
+  points_used     Int?              @default(0)
   updated_at      DateTime?         @default(now()) @db.Timestamp(6)
 
   transaction_items transaction_items[]
@@ -121,6 +129,7 @@ model transaction_items {
 
 model vouchers {
   id              Int       @id @default(autoincrement())
+  code            String
   event_id        Int?
   discount_amount Int?
   start_date      DateTime? @db.Timestamp(6)
@@ -164,4 +173,6 @@ model reviews {
 
   events events? @relation(fields: [event_id], references: [id])
   users  users?  @relation(fields: [user_id], references: [id])
+
+  @@unique   ([user_id, event_id])
 }

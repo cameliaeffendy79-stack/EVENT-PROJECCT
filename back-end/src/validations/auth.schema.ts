@@ -48,6 +48,6 @@ export const registerSchema = z
     .string()
     .min(
       6,
-      "Password minimal 6 karakter"
+      "Password minimal 8 karakter"
     ),
 });

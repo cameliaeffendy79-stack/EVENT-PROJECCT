@@ -6,25 +6,19 @@ import {
 
 import { ZodObject } from "zod";
 
-export const validate =
-  (schema: ZodObject) =>
-  async (
-    req: Request,
-    res: Response,
-    next: NextFunction
-  ) => {
-    try {
-      await schema.parseAsync(req.body);
-
-      next();
-    } catch (error: any) {
-      return res.status(400).json({
-        message: "Validation error",
-
-        errors:
-          error?.errors ||
-          error?.issues ||
-          [],
-      });
-    }
-  };
+export const validate = (schema: ZodObject) => (req: Request, res: Response, next: NextFunction) => {
+  if (req.body.tickets && typeof req.body.tickets === 'string') {
+    try { req.body.tickets = JSON.parse(req.body.tickets); } catch (e) {}
+  }
+  const result = schema.safeParse(req.body);
+  
+  if (!result.success) {
+    
+    
+    return res.status(400).json({ 
+      message: "Validation error", 
+      details: result.error.flatten().fieldErrors 
+    });
+  }
+  next();
+};

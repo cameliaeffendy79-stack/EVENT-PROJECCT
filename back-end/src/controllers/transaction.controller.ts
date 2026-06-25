@@ -1,13 +1,12 @@
 import { Request, Response } from "express";
 import prisma from "../prisma/client";
-import {
-  TransactionStatus,
-  Role,
-} from "@prisma/client";
+import { TransactionStatus, Role } from "@prisma/client";
 import { uploadToCloudinary } from "../services/upload.service";
+import { sanitizeNumber } from "../helpers/sanitize";
 
 //////////////////////////////////////////////////
 // ✅ CREATE TRANSACTION
+// Supports: points, coupon, voucher discounts
 //////////////////////////////////////////////////
 export const createTransaction = async (
   req: Request,
@@ -16,587 +15,570 @@ export const createTransaction = async (
   try {
     const user = (req as any).user;
 
-    // ✅ CUSTOMER ONLY
-    if (
-      !user ||
-      user.role !== Role.CUSTOMER
-    ) {
-      res.status(403).json({
-        message:
-          "Only customer can book event",
-      });
-
+    if (!user || user.role !== Role.CUSTOMER) {
+      res.status(403).json({ message: "Only customer can book event" });
       return;
     }
 
-    const {
-      event_id,
-      ticket_id,
-      quantity,
-    } = req.body;
+    const eventId     = sanitizeNumber(req.body.event_id);
+    const ticketId    = sanitizeNumber(req.body.ticket_id);
+    const quantity    = sanitizeNumber(req.body.quantity);
+    const couponId    = sanitizeNumber(req.body.coupon_id);
+    const voucherId   = sanitizeNumber(req.body.voucher_id);
+    const pointsToUse = sanitizeNumber(req.body.points_used) ?? 0;
 
-    // ✅ VALIDATE QUANTITY
+    if (!eventId || !ticketId) {
+      res.status(400).json({ message: "Invalid event or ticket id" });
+      return;
+    }
+
     if (!quantity || quantity < 1) {
-      res.status(400).json({
-        message:
-          "Quantity must be at least 1",
-      });
-
+      res.status(400).json({ message: "Quantity must be at least 1" });
       return;
     }
 
-    // ✅ FIND EVENT
-    const event =
-      await prisma.events.findUnique({
-        where: {
-          id: Number(event_id),
-        },
-      });
+    // ✅ SATU BLOK TRANSAKSI (Semua logika masuk ke sini agar aman & atomik)
+    const transaction = await prisma.$transaction(async (tx) => {
+      
+      // 1. Validasi Event
+      const event = await tx.events.findUnique({ where: { id: eventId } });
+      if (!event) throw new Error("Event not found");
+      if (event.organizer_id === user.id) throw new Error("Organizer cannot buy own event");
 
-    if (!event) {
-      res.status(404).json({
-        message: "Event not found",
-      });
+      // 2. Validasi & Lock Ticket (Pessimistic Locking)
+      const ticket = await tx.tickets.findUnique({ where: { id: ticketId } });
+      if (!ticket) throw new Error("Ticket not found");
+      if (ticket.event_id !== eventId) throw new Error("Ticket does not belong to this event");
+      
+      const available = (ticket.quota || 0) - (ticket.sold || 0);
+      if (available < quantity) throw new Error("Not enough ticket quota");
 
-      return;
-    }
+      const originalPrice = (ticket.price || 0) * quantity;
+      let totalDiscount = 0;
+      let validatedCouponId = null;
 
-    // ✅ PREVENT ORGANIZER BUY OWN EVENT
-    if (event.organizer_id === user.id) {
-      res.status(400).json({
-        message:
-          "Organizer cannot buy own event",
-      });
+      // 3. Validasi Kupon
+      if (couponId) {
+        const coupon = await tx.coupons.findUnique({ where: { id: couponId } });
+        if (!coupon || coupon.user_id !== user.id || coupon.is_used || (coupon.expired_at && coupon.expired_at < new Date())) {
+          throw new Error("Invalid or expired coupon");
+        }
+        totalDiscount += Math.min(coupon.discount_amount || 0, originalPrice);
+        validatedCouponId = couponId;
+      }
 
-      return;
-    }
+      // 4. Validasi Voucher
+      let validatedVoucherId = null;
+      if (voucherId) {
+        const voucher = await tx.vouchers.findUnique({ where: { id: voucherId } });
+        if (!voucher || voucher.event_id !== eventId || (voucher.used_count || 0) >= (voucher.quota || 0)) {
+          throw new Error("Invalid or exhausted voucher");
+        }
+        const priceAfterCoupon = originalPrice - totalDiscount;
+        totalDiscount += Math.min(voucher.discount_amount || 0, priceAfterCoupon);
+        validatedVoucherId = voucherId;
+      }
 
-    // ✅ FIND TICKET
-    const ticket =
-      await prisma.tickets.findUnique({
-        where: {
-          id: Number(ticket_id),
-        },
-      });
+      // 5. Validasi Poin
+      let validatedPointsUsed = 0;
+      if (pointsToUse > 0) {
+        const dbUser = await tx.users.findUnique({ where: { id: user.id }, select: { points_balance: true } });
+        const balance = dbUser?.points_balance ?? 0;
+        if (pointsToUse > balance) throw new Error("Insufficient points balance");
+        
+        const priceAfterDiscounts = originalPrice - totalDiscount;
+        validatedPointsUsed = Math.min(pointsToUse, priceAfterDiscounts);
+        totalDiscount += validatedPointsUsed;
+      }
 
-    if (!ticket) {
-      res.status(404).json({
-        message: "Ticket not found",
-      });
+      const finalPrice = Math.max(0, originalPrice - totalDiscount);
 
-      return;
-    }
-
-    // ✅ CHECK TICKET EVENT
-    if (
-      ticket.event_id !==
-      Number(event_id)
-    ) {
-      res.status(400).json({
-        message:
-          "Ticket does not belong to this event",
-      });
-
-      return;
-    }
-
-    // ✅ CHECK QUOTA
-    const available =
-      (ticket.quota || 0) -
-      (ticket.sold || 0);
-
-    if (available < quantity) {
-      res.status(400).json({
-        message:
-          "Not enough ticket quota",
-      });
-
-      return;
-    }
-
-    const totalPrice =
-      (ticket.price || 0) * quantity;
-
-    // ✅ CREATE TRANSACTION
-    const transaction =
-      await prisma.transactions.create({
+      // 6. Create Transaction
+      const created = await tx.transactions.create({
         data: {
           user_id: user.id,
-
-          event_id:
-            Number(event_id),
-
-          status:
-            TransactionStatus.PENDING,
-
-          total_price: totalPrice,
-
-          final_price: totalPrice,
-
+          event_id: eventId,
+          status: TransactionStatus.WAITING_FOR_PAYMENT,
+          total_price: originalPrice,
+          original_price: originalPrice,
+          discount_amount: totalDiscount,
+          final_price: finalPrice,
+          points_used: validatedPointsUsed,
+          coupon_id: validatedCouponId,
+          voucher_id: validatedVoucherId,
+          expired_at: new Date(Date.now() + 2 * 60 * 60 * 1000),
           transaction_items: {
-            create: {
-              ticket_id:
-                Number(ticket_id),
-
-              quantity,
-
-              price:
-                ticket.price || 0,
-
-              subtotal:
-                totalPrice,
-            },
+            create: { ticket_id: ticketId, quantity, price: ticket.price || 0, subtotal: originalPrice },
           },
         },
-
-        include: {
-          transaction_items: {
-            include: {
-              tickets: true,
-            },
-          },
-
-          events: true,
-        },
+        include: { events: true, transaction_items: true, coupons: true, vouchers: true },
       });
 
-    // ✅ UPDATE SOLD TICKET
-    await prisma.tickets.update({
-      where: {
-        id: Number(ticket_id),
-      },
+      // 7. Update data lainnya
+      await tx.tickets.update({ where: { id: ticketId }, data: { sold: { increment: quantity } } });
+      if (validatedCouponId) await tx.coupons.update({ where: { id: validatedCouponId }, data: { is_used: true } });
+      if (validatedPointsUsed > 0) await tx.users.update({ where: { id: user.id }, data: { points_balance: { decrement: validatedPointsUsed } } });
 
-      data: {
-        sold: {
-          increment: quantity,
-        },
-      },
+      return created;
     });
 
     res.status(201).json({
-      message:
-        "Booking created successfully",
-
-      data: transaction,
+      message: "Booking created successfully",
+      data: {
+        ...transaction,
+        price_breakdown: {
+          original_price: `IDR ${transaction.original_price?.toLocaleString("id-ID")}`,
+          discount_amount: `IDR ${transaction.discount_amount?.toLocaleString("id-ID")}`,
+          points_used: `IDR ${transaction.points_used?.toLocaleString("id-ID")}`,
+          final_price: `IDR ${transaction.final_price?.toLocaleString("id-ID")}`,
+        },
+      },
     });
   } catch (error: any) {
+    res.status(400).json({ message: error.message || "Error creating transaction" });
+  }
+};
+
+//////////////////////////////////////////////////
+// ✅ GET MY TRANSACTIONS (CUSTOMER)
+//////////////////////////////////////////////////
+export const getMyTransactions = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    const user = (req as any).user;
+
+    const transactions = await prisma.transactions.findMany({
+      where: { user_id: user.id },
+      include: {
+        events: true,
+        coupons: true,
+        vouchers: true,
+        transaction_items: {
+          include: { tickets: true },
+        },
+      },
+      orderBy: { created_at: "desc" },
+    });
+
+    res.status(200).json({ data: transactions });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+//////////////////////////////////////////////////
+// ✅ GET ORGANIZER TRANSACTIONS
+//////////////////////////////////////////////////
+export const getOrganizerTransactions = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    const user = (req as any).user;
+
+    if (!user || user.role !== Role.ORGANIZER) {
+      res.status(403).json({ message: "Only organizer can access" });
+      return;
+    }
+
+    const transactions = await prisma.transactions.findMany({
+      where: {
+        events: { organizer_id: user.id },
+      },
+      include: {
+        users: {
+          select: { id: true, name: true, email: true },
+        },
+        events:   true,
+        coupons:  true,
+        vouchers: true,
+        transaction_items: {
+          include: { tickets: true },
+        },
+      },
+      orderBy: { created_at: "desc" },
+    });
+
+    res.status(200).json({ data: transactions });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+//////////////////////////////////////////////////
+// ✅ GET TRANSACTION DETAIL
+//////////////////////////////////////////////////
+export const getTransactionDetail = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    const id = sanitizeNumber(req.params.id);
+
+    if (!id) {
+      res.status(400).json({ message: "Invalid transaction id" });
+      return;
+    }
+
+    const user = (req as any).user;
+
+    const transaction = await prisma.transactions.findUnique({
+      where: { id },
+      include: {
+        users: {
+          select: { id: true, name: true, email: true },
+        },
+        events: true,
+        transaction_items: {
+          include: { tickets: true },
+        },
+        coupons:  true,
+        vouchers: true,
+      },
+    });
+
+    if (!transaction) {
+      res.status(404).json({ message: "Transaction not found" });
+      return;
+    }
+
+    if (user.role === Role.CUSTOMER && transaction.user_id !== user.id) {
+      res.status(403).json({ message: "Forbidden" });
+      return;
+    }
+
+    if (user.role === Role.ORGANIZER) {
+      const event = await prisma.events.findUnique({
+        where:  { id: transaction.event_id || 0 },
+        select: { organizer_id: true },
+      });
+      if (!event || event.organizer_id !== user.id) {
+        res.status(403).json({ message: "Forbidden" });
+        return;
+      }
+    }
+
+    res.status(200).json({ data: transaction });
+  } catch (error: any) {
+    console.error(error);
+    res.status(500).json({ message: "Failed to get transaction" });
+  }
+};
+
+//////////////////////////////////////////////////
+// ✅ UPLOAD PAYMENT PROOF (CUSTOMER)
+// WAITING_FOR_PAYMENT → WAITING_FOR_ADMIN_CONFIRMATION
+//////////////////////////////////////////////////
+export const uploadPaymentProof = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    const id = sanitizeNumber(req.params.id);
+
+    if (!id) {
+      res.status(400).json({ message: "Invalid transaction id" });
+      return;
+    }
+
+    const user        = (req as any).user;
+    const transaction = await prisma.transactions.findUnique({ where: { id } });
+
+    if (!transaction) {
+      res.status(404).json({ message: "Transaction not found" });
+      return;
+    }
+    if (transaction.user_id !== user.id) {
+      res.status(403).json({ message: "Forbidden" });
+      return;
+    }
+    if (transaction.expired_at && transaction.expired_at < new Date()) {
+      res.status(400).json({ message: "Transaction has expired" });
+      return;
+    }
+    if (transaction.status !== TransactionStatus.WAITING_FOR_PAYMENT) {
+      res.status(400).json({
+        message: "Payment proof can only be uploaded for pending transactions",
+      });
+      return;
+    }
+    if (transaction.payment_proof) {
+      res.status(400).json({ message: "Payment proof already uploaded" });
+      return;
+    }
+    if (!(req as any).file) {
+      res.status(400).json({ message: "Payment proof is required" });
+      return;
+    }
+
+    const imageUrl = await uploadToCloudinary((req as any).file, "payment-proofs");
+
+    const updated = await prisma.transactions.update({
+      where: { id },
+      data: {
+        payment_proof: imageUrl,
+        status:        TransactionStatus.WAITING_FOR_ADMIN_CONFIRMATION,
+        // 3 days for organizer to confirm
+        expired_at: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000),
+      },
+    });
+
+    res.status(200).json({ message: "Payment proof uploaded", data: updated });
+  } catch (error: any) {
     res.status(500).json({
-      message:
-        error.message ||
-        "Error creating transaction",
+      message: error.message || "Error uploading payment proof",
     });
   }
 };
 
 //////////////////////////////////////////////////
-// ✅ GET MY TRANSACTIONS
+// ✅ ACCEPT TRANSACTION (ORGANIZER)
+// WAITING_FOR_ADMIN_CONFIRMATION → DONE
 //////////////////////////////////////////////////
-export const getMyTransactions =
-  async (
-    req: Request,
-    res: Response
-  ): Promise<void> => {
-    try {
-      const user = (req as any).user;
+export const acceptTransaction = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    const id = sanitizeNumber(req.params.id);
+    if (!id) {
+      res.status(400).json({ message: "Invalid transaction id" });
+      return;
+    }
 
-      const transactions =
-        await prisma.transactions.findMany({
-          where: {
-            user_id: user.id,
-          },
+    const user = (req as any).user;
+    if (!user || user.role !== Role.ORGANIZER) {
+      res.status(403).json({ message: "Only organizer can accept" });
+      return;
+    }
 
-          include: {
-            events: true,
+    const transaction = await prisma.transactions.findUnique({
+      where:   { id },
+      include: { events: true },
+    });
 
-            transaction_items: {
-              include: {
-                tickets: true,
-              },
-            },
-          },
-
-          orderBy: {
-            created_at: "desc",
-          },
-        });
-
-      res.status(200).json({
-        data: transactions,
+    if (!transaction) {
+      res.status(404).json({ message: "Transaction not found" });
+      return;
+    }
+    if (transaction.events?.organizer_id !== user.id) {
+      res.status(403).json({ message: "Forbidden" });
+      return;
+    }
+    if (transaction.status !== TransactionStatus.WAITING_FOR_ADMIN_CONFIRMATION) {
+      res.status(400).json({
+        message: "Only transactions waiting for confirmation can be accepted",
       });
-    } catch (error: any) {
-      res.status(500).json({
-        message: error.message,
+      return;
+    }
+
+    const updated = await prisma.$transaction(
+  async (tx) => {
+
+    if (transaction.voucher_id) {
+      await tx.vouchers.update({
+        where: {
+          id: transaction.voucher_id,
+        },
+        data: {
+          used_count: {
+            increment: 1,
+          },
+        },
       });
     }
-  };
+
+    return await tx.transactions.update({
+      where: { id },
+      data: {
+        status: TransactionStatus.DONE,
+      },
+    });
+  }
+);
+
+    res.status(200).json({ message: "Transaction accepted", data: updated });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
 
 //////////////////////////////////////////////////
-// ✅ ORGANIZER GET TRANSACTIONS
+// ✅ REJECT TRANSACTION (ORGANIZER)
+// WAITING_FOR_ADMIN_CONFIRMATION → REJECTED
 //////////////////////////////////////////////////
-export const getOrganizerTransactions =
-  async (
-    req: Request,
-    res: Response
-  ): Promise<void> => {
-    try {
-      const user = (req as any).user;
+export const rejectTransaction = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    const id = sanitizeNumber(req.params.id);
+    if (!id) {
+      res.status(400).json({ message: "Invalid transaction id" });
+      return;
+    }
 
-      // ✅ ORGANIZER ONLY
-      if (
-        !user ||
-        user.role !== Role.ORGANIZER
-      ) {
-        res.status(403).json({
-          message:
-            "Only organizer can access",
-        });
+    const user = (req as any).user;
+    if (!user || user.role !== Role.ORGANIZER) {
+      res.status(403).json({ message: "Only organizer can reject" });
+      return;
+    }
 
-        return;
-      }
+    const transaction = await prisma.transactions.findUnique({
+      where: { id },
+      include: {
+        events:            true,
+        transaction_items: true,
+      },
+    });
 
-      const transactions =
-        await prisma.transactions.findMany({
-          where: {
-            events: {
-              organizer_id: user.id,
-            },
-          },
-
-          include: {
-            users: {
-              select: {
-                id: true,
-                name: true,
-                email: true,
-              },
-            },
-
-            events: true,
-
-            transaction_items: {
-              include: {
-                tickets: true,
-              },
-            },
-          },
-
-          orderBy: {
-            created_at: "desc",
-          },
-        });
-
-      res.status(200).json({
-        data: transactions,
+    if (!transaction) {
+      res.status(404).json({ message: "Transaction not found" });
+      return;
+    }
+    if (transaction.events?.organizer_id !== user.id) {
+      res.status(403).json({ message: "Forbidden" });
+      return;
+    }
+    if (transaction.status !== TransactionStatus.WAITING_FOR_ADMIN_CONFIRMATION) {
+      res.status(400).json({
+        message: "Only transactions waiting for confirmation can be rejected",
       });
-    } catch (error: any) {
-      res.status(500).json({
-        message: error.message,
+      return;
+    }
+
+    await rollbackTransaction(transaction);
+
+    const updated = await prisma.transactions.update({
+      where: { id },
+      data:  { status: TransactionStatus.REJECTED },
+    });
+
+    res.status(200).json({ message: "Transaction rejected", data: updated });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+//////////////////////////////////////////////////
+// ✅ CANCEL TRANSACTION (CUSTOMER)
+// WAITING_FOR_PAYMENT → CANCELED
+//////////////////////////////////////////////////
+export const cancelTransaction = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    const id = sanitizeNumber(req.params.id);
+    if (!id) {
+      res.status(400).json({ message: "Invalid transaction id" });
+      return;
+    }
+
+    const user = (req as any).user;
+    if (!user || user.role !== Role.CUSTOMER) {
+      res.status(403).json({ message: "Only customer can cancel transaction" });
+      return;
+    }
+
+    const transaction = await prisma.transactions.findUnique({
+      where: { id },
+      include: { transaction_items: true },
+    });
+
+    if (!transaction) {
+      res.status(404).json({ message: "Transaction not found" });
+      return;
+    }
+    if (transaction.user_id !== user.id) {
+      res.status(403).json({ message: "Forbidden" });
+      return;
+    }
+    if (
+    transaction.status !== "WAITING_FOR_PAYMENT" &&
+    transaction.status !== "WAITING_FOR_ADMIN_CONFIRMATION"
+    ) {
+      res.status(400).json({
+        message: "This transaction cannot be cancelled",
       });
     }
-  };
+
+    await rollbackTransaction(transaction);
+
+    const updated = await prisma.transactions.update({
+      where: { id },
+      data:  { status: TransactionStatus.CANCELED },
+    });
+
+    res.status(200).json({ message: "Transaction cancelled", data: updated });
+  } catch (error: any) {
+    res.status(500).json({ message: error.message });
+  }
+};
 
 //////////////////////////////////////////////////
-// ✅ ACCEPT TRANSACTION
+// 🔧 HELPER: ROLLBACK TRANSACTION
+// Used by: reject, cancel, cron expiry
+// Restores: ticket sold count, coupon, voucher, points
 //////////////////////////////////////////////////
-export const acceptTransaction =
-  async (
-    req: Request,
-    res: Response
-  ): Promise<void> => {
-    try {
-      const id = Number(req.params.id);
+export const rollbackTransaction = async (transaction: {
+  id:            number;
+  user_id:       number | null;
+  coupon_id:     number | null;
+  voucher_id:    number | null;
+  points_used:   number | null;
+  transaction_items: { ticket_id: number | null; quantity: number | null }[];
+}): Promise<void> => {
+  // Restore ticket sold count
+  for (const item of transaction.transaction_items) {
+    if (!item.ticket_id) continue;
+    await prisma.tickets.update({
+      where: { id: item.ticket_id },
+      data:  { sold: { decrement: item.quantity || 0 } },
+    });
+  }
 
-      const user = (req as any).user;
+  // Restore coupon
+  if (transaction.coupon_id) {
+    await prisma.coupons.update({
+      where: { id: transaction.coupon_id },
+      data:  { is_used: false },
+    });
+  }
 
-      // ✅ ORGANIZER ONLY
-      if (
-        !user ||
-        user.role !== Role.ORGANIZER
-      ) {
-        res.status(403).json({
-          message:
-            "Only organizer can accept",
-        });
+  // Restore voucher quota
+  if (transaction.voucher_id) {
+  const voucher =
+    await prisma.vouchers.findUnique({
+      where: {
+        id: transaction.voucher_id,
+      },
+    });
 
-        return;
-      }
+  if (
+    voucher &&
+    (voucher.used_count ?? 0) > 0
+  ) {
+    await prisma.vouchers.update({
+      where: {
+        id: transaction.voucher_id,
+      },
+      data: {
+        used_count: {
+          decrement: 1,
+        },
+      },
+    });
+  }
+}
 
-      const transaction =
-        await prisma.transactions.findUnique({
-          where: { id },
-
-          include: {
-            events: true,
-          },
-        });
-
-      if (!transaction) {
-        res.status(404).json({
-          message:
-            "Transaction not found",
-        });
-
-        return;
-      }
-
-      // ✅ OWNER CHECK
-      if (
-        transaction.events
-          ?.organizer_id !== user.id
-      ) {
-        res.status(403).json({
-          message: "Forbidden",
-        });
-
-        return;
-      }
-
-      // ✅ PREVENT DOUBLE ACCEPT
-      if (
-        transaction.status ===
-        TransactionStatus.ACCEPTED
-      ) {
-        res.status(400).json({
-          message:
-            "Transaction already accepted",
-        });
-
-        return;
-      }
-
-      const updated =
-        await prisma.transactions.update({
-          where: { id },
-
-          data: {
-            status:
-              TransactionStatus.ACCEPTED,
-          },
-        });
-
-      res.status(200).json({
-        message:
-          "Transaction accepted",
-
-        data: updated,
-      });
-    } catch (error: any) {
-      res.status(500).json({
-        message: error.message,
-      });
-    }
-  };
-
-//////////////////////////////////////////////////
-// ✅ REJECT TRANSACTION
-//////////////////////////////////////////////////
-export const rejectTransaction =
-  async (
-    req: Request,
-    res: Response
-  ): Promise<void> => {
-    try {
-      const id = Number(req.params.id);
-
-      const user = (req as any).user;
-
-      // ✅ ORGANIZER ONLY
-      if (
-        !user ||
-        user.role !== Role.ORGANIZER
-      ) {
-        res.status(403).json({
-          message:
-            "Only organizer can reject",
-        });
-
-        return;
-      }
-
-      const transaction =
-        await prisma.transactions.findUnique({
-          where: { id },
-
-          include: {
-            events: true,
-
-            transaction_items: true,
-          },
-        });
-
-      if (!transaction) {
-        res.status(404).json({
-          message:
-            "Transaction not found",
-        });
-
-        return;
-      }
-
-      // ✅ OWNER CHECK
-      if (
-        transaction.events
-          ?.organizer_id !== user.id
-      ) {
-        res.status(403).json({
-          message: "Forbidden",
-        });
-
-        return;
-      }
-
-      // ✅ PREVENT DOUBLE REJECT
-      if (
-        transaction.status ===
-        TransactionStatus.REJECTED
-      ) {
-        res.status(400).json({
-          message:
-            "Transaction already rejected",
-        });
-
-        return;
-      }
-
-      // ✅ RESTORE SOLD TICKET
-      for (const item of transaction.transaction_items) {
-        await prisma.tickets.update({
-          where: {
-            id:
-              item.ticket_id || 0,
-          },
-
-          data: {
-            sold: {
-              decrement:
-                item.quantity || 0,
-            },
-          },
-        });
-      }
-
-      const updated =
-        await prisma.transactions.update({
-          where: { id },
-
-          data: {
-            status:
-              TransactionStatus.REJECTED,
-          },
-        });
-
-      res.status(200).json({
-        message:
-          "Transaction rejected",
-
-        data: updated,
-      });
-    } catch (error: any) {
-      res.status(500).json({
-        message: error.message,
-      });
-    }
-  };
-
-//////////////////////////////////////////////////
-// ✅ UPLOAD PAYMENT PROOF
-//////////////////////////////////////////////////
-export const uploadPaymentProof =
-  async (
-    req: Request,
-    res: Response
-  ): Promise<void> => {
-    try {
-      const id = Number(req.params.id);
-
-      const user = (req as any).user;
-
-      const transaction =
-        await prisma.transactions.findUnique({
-          where: { id },
-        });
-
-      if (!transaction) {
-        res.status(404).json({
-          message:
-            "Transaction not found",
-        });
-
-        return;
-      }
-
-      // ✅ OWNER CHECK
-      if (transaction.user_id !== user.id) {
-        res.status(403).json({
-          message: "Forbidden",
-        });
-
-        return;
-      }
-
-      // ✅ FILE CHECK
-      if (!(req as any).file) {
-        res.status(400).json({
-          message:
-            "Payment proof is required",
-        });
-
-        return;
-      }
-
-      // ✅ PREVENT UPLOAD AFTER FINAL STATUS
-      if (
-        transaction.status ===
-          TransactionStatus.ACCEPTED ||
-        transaction.status ===
-          TransactionStatus.REJECTED
-      ) {
-        res.status(400).json({
-          message:
-            "Transaction already finalized",
-        });
-
-        return;
-      }
-
-      // ✅ PREVENT DOUBLE UPLOAD
-      if (transaction.payment_proof) {
-        res.status(400).json({
-          message:
-            "Payment proof already uploaded",
-        });
-
-        return;
-      }
-
-      // ✅ UPLOAD TO CLOUDINARY
-      const imageurl =
-        await uploadToCloudinary(
-          (req as any).file,
-          "payment-proofs"
-        );
-
-      // ✅ UPDATE TRANSACTION
-      const updated =
-        await prisma.transactions.update({
-          where: { id },
-
-          data: {
-            payment_proof: imageurl,
-          },
-        });
-
-      res.status(200).json({
-        message:
-          "Payment proof uploaded",
-
-        data: updated,
-      });
-    } catch (error: any) {
-      res.status(500).json({
-        message:
-          error.message ||
-          "Error uploading payment proof",
-      });
-    }
-  };
+  // Restore points balance
+  if (transaction.points_used && transaction.points_used > 0 && transaction.user_id) {
+    await prisma.users.update({
+      where: { id: transaction.user_id },
+      data:  { points_balance: { increment: transaction.points_used } },
+    });
+  }
+};

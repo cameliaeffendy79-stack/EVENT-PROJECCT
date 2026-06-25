@@ -11,5 +11,5 @@ export interface Auth {
 
   role?: Role;
 
-  referral_code?: string;
+  referred_by_code?: string;
 }

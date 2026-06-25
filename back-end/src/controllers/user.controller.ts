@@ -33,6 +33,8 @@ export const updateProfile =
           },
         });
 
+        
+
       res.status(200).json({
         message:
           "Profile updated",
@@ -42,6 +44,7 @@ export const updateProfile =
     } catch (error: any) {
       res.status(500).json({
         message: error.message,
+        
       });
     }
   };
@@ -49,56 +52,58 @@ export const updateProfile =
   //////////////////////////////////////////////////
 // ✅ UPLOAD PROFILE PICTURE
 //////////////////////////////////////////////////
-export const uploadProfilePicture =
-  async (
-    req: Request,
-    res: Response
-  ): Promise<void> => {
-    try {
-      const user =
-        (req as any).user;
+export const uploadProfilePicture = async (
+  req: Request,
+  res: Response
+): Promise<void> => {
+  try {
+    console.log("USER:", (req as any).user);
+    console.log("FILE:", (req as any).file);
+    const user = (req as any).user;
+    const file = (req as any).file;
 
-      if (!req.file) {
-        res.status(400).json({
-          message:
-            "Image is required",
-        });
-
-        return;
-      }
-
-      // upload image
-      const imageUrl =
-        await uploadToCloudinary(
-          req.file,
-          "profile-pictures"
-        );
-
-      // update db
-      const updated =
-        await prisma.users.update({
-          where: {
-            id: user.id,
-          },
-
-          data: {
-            profile_picture:
-              imageUrl,
-          },
-        });
-
-      res.status(200).json({
-        message:
-          "Profile picture updated",
-
-        data: updated,
+    if (!file) {
+      res.status(400).json({
+        message: "Image is required",
       });
-    } catch (error: any) {
-      res.status(500).json({
-        message: error.message,
-      });
+      return;
     }
-  };
+
+    const imageUrl = await uploadToCloudinary(
+      file,
+      "profile-pictures"
+    );
+
+    const updatedUser = await prisma.users.update({
+      where: {
+        id: user.id,
+      },
+      data: {
+        profile_picture: imageUrl,
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        profile_picture: true,
+        referral_code: true,
+        points_balance: true,
+      },
+    });
+
+    res.status(200).json({
+      message: "Profile picture updated",
+      data: updatedUser,
+    });
+  } catch (error: any) {
+    console.error(error);
+
+    res.status(500).json({
+      message: error.message,
+    });
+  }
+};
 
   //////////////////////////////////////////////////
 // ✅ CHANGE PASSWORD

@@ -1,5 +1,6 @@
 import multer from "multer";
 import { Request } from "express";
+import cloudinary from "../lib/cloudinary";
 
 // ✅ Simpan file di memory
 const storage = multer.memoryStorage();
@@ -25,12 +26,24 @@ function fileFilter(
 
 // ✅ Multer config
 export const upload = multer({
-  storage,
-
+  storage: multer.memoryStorage(),
   limits: {
-    // maksimal 5MB
     fileSize: 5 * 1024 * 1024,
   },
-
-  fileFilter,
 });
+
+export const uploadBufferToCloudinary = (
+  buffer: Buffer,
+  folder: string = "events"
+): Promise<string> => {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      { folder, resource_type: "image" },
+      (error, result) => {
+        if (error || !result) return reject(error);
+        resolve(result.secure_url); // ← ini yang disimpan ke DB
+      }
+    );
+    stream.end(buffer);
+  });
+};

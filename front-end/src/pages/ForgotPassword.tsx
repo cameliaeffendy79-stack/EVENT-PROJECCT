@@ -1,137 +1,47 @@
 import { useState } from "react";
+import api from "../lib/api";
 
 export default function ForgotPassword() {
   const [email, setEmail] = useState("");
-  const [newPassword, setNewPassword] =
-    useState("");
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState("");
 
-  const handleReset = async () => {
-    try {
-      if (!email || !newPassword) {
-        alert("Please fill all fields");
-        return;
-      }
-
-      const response = await fetch(
-        "http://localhost:5000/auth/reset-password",
-        {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            email,
-            newPassword,
-          }),
-        }
-      );
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        alert(result.message);
-        return;
-      }
-
-      alert("Password reset success");
-
-      setEmail("");
-      setNewPassword("");
-    } catch (error) {
-      console.error(error);
-
-      alert("Failed to reset password");
-    }
-  };
+  const handleSubmit = async (e: React.FormEvent) => {
+  e.preventDefault();
+  setLoading(true);
+  try {
+    // Cukup gunakan endpoint-nya saja
+    const res = await api.post("/auth/forgot-password", { email }); 
+    setMessage(res.data.message);
+  } catch (error: any) {
+    setMessage(error.response?.data?.message || "Terjadi kesalahan");
+  } finally {
+    setLoading(false);
+  }
+};
 
   return (
-    <div
-      className="
-        min-h-screen
-        flex
-        items-center
-        justify-center
-        bg-gray-100
-        p-6
-      "
-    >
-      <div
-        className="
-          bg-white
-          p-8
-          rounded-2xl
-          shadow-lg
-          w-full
-          max-w-md
-        "
-      >
-        <h2
-          className="
-            text-2xl
-            font-bold
-            mb-6
-            text-center
-          "
+    <div className="max-w-md mx-auto mt-20 p-8 border rounded-2xl bg-white shadow-sm">
+      <h2 className="text-2xl font-bold mb-2">Lupa Password?</h2>
+      <p className="text-gray-500 mb-6 text-sm">Masukkan email Anda untuk menerima link reset.</p>
+      
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <input
+          type="email"
+          placeholder="email@example.com"
+          className="w-full px-4 py-3 rounded-xl border outline-none"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          required
+        />
+        <button 
+          disabled={loading}
+          className="w-full py-3 bg-blue-600 text-white rounded-xl font-semibold hover:bg-blue-700 transition"
         >
-          Reset Password
-        </h2>
-
-        <div className="space-y-4">
-          <input
-            type="email"
-            placeholder="Enter your email"
-            value={email}
-            onChange={(e) =>
-              setEmail(e.target.value)
-            }
-            className="
-              w-full
-              border
-              rounded-lg
-              px-4
-              py-3
-              outline-none
-              focus:ring-2
-              focus:ring-blue-500
-            "
-          />
-
-          <input
-            type="password"
-            placeholder="New Password"
-            value={newPassword}
-            onChange={(e) =>
-              setNewPassword(e.target.value)
-            }
-            className="
-              w-full
-              border
-              rounded-lg
-              px-4
-              py-3
-              outline-none
-              focus:ring-2
-              focus:ring-blue-500
-            "
-          />
-
-          <button
-            onClick={handleReset}
-            className="
-              w-full
-              bg-blue-600
-              hover:bg-blue-700
-              text-white
-              py-3
-              rounded-lg
-              font-semibold
-              transition
-            "
-          >
-            Reset Password
-          </button>
-        </div>
-      </div>
+          {loading ? "Mengirim..." : "Kirim Link Reset"}
+        </button>
+      </form>
+      {message && <p className="mt-4 text-center text-sm text-blue-600 font-medium">{message}</p>}
     </div>
   );
 }

@@ -32,21 +32,21 @@ export async function registerUser(
     // ✅ CHECK REFERRAL
   let referrer = null;
 
-  if (data.referral_code) {
-    referrer =
-      await prisma.users.findUnique({
-        where: {
-          referral_code:
-            data.referral_code,
-        },
-      });
+  if (data.referred_by_code) {
+  referrer =
+    await prisma.users.findUnique({
+      where: {
+        referral_code:
+          data.referred_by_code,
+      },
+    });
 
-    if (!referrer) {
-      throw new Error(
-        "Invalid referral code"
-      );
-    }
+  if (!referrer) {
+    throw new Error(
+      "Invalid referral code"
+    );
   }
+}
 
   // ✅ GENERATE REFERRAL CODE
   const myReferralCode =
@@ -72,10 +72,60 @@ export async function registerUser(
         referral_code:
           myReferralCode,
 
+        points_balance: 0,
+
         referred_by_id:
           referrer?.id,
       },
     });
+
+    // 6. Reward Logic (Jika ada referrer)
+    if (referrer) {
+      // Logic expired_at 90 hari
+      const expiryDate = new Date(
+        Date.now() + 1000 * 60 * 60 * 24 * 90
+      );
+
+      // A. Kasih 10.000 points ke referrer (Record di tabel points)
+      await prisma.points.create({
+        data: {
+          user_id: referrer.id,
+          amount: 10000,
+          expired_at: expiryDate,
+          is_used: false,
+        },
+      });
+
+      // B. Update balance (increment 10.000)
+      await prisma.users.update({
+        where: {
+          id: referrer.id,
+        },
+        data: {
+          points_balance: {
+            increment: 10000,
+          },
+        },
+      });
+
+  // kasih coupon ke user baru
+  await prisma.coupons.create({
+    data: {
+      user_id: user.id,
+
+      discount_amount: 10000,
+
+      expired_at: new Date(
+        Date.now() +
+          1000 *
+            60 *
+            60 *
+            24 *
+            90
+      ),
+    },
+  });
+}
 
   return {
     id: user.id,
@@ -133,11 +183,19 @@ export async function loginUser(
 
   return {
     token,
+
     user: {
       id: user.id,
+
       name: user.name,
+
       email: user.email,
+
       role: user.role,
+
+      referral_code:
+        user.referral_code,
+
       profile_picture:
         user.profile_picture,
     },
